@@ -30,6 +30,11 @@ public sealed class IdleInvocationController : IDisposable
     private bool _isSystemSuspended;
 
     private ulong _automaticActivationLastInputUptime;
+
+    // Tracks continuous time during which automatic invocation is permitted.
+    private DateTimeOffset? _eligibleIdleStartedAt;
+    private ulong _eligibleIdleLastInputUptime;
+
     private DateTimeOffset _activationAllowedAfter = DateTimeOffset.MinValue;
     private DateTimeOffset _lastCheckTimestamp = DateTimeOffset.MinValue;
 
@@ -86,7 +91,7 @@ public sealed class IdleInvocationController : IDisposable
             return true;
 
         _lastCheckTimestamp = DateTimeOffset.Now;
-        _timer.Change(TimeSpan.Zero, TimeSpan.FromSeconds(1));
+        _timer.Change(TimeSpan.Zero, TimeSpan.FromMilliseconds(500));
         _timerStarted = true;
 
         return true;
@@ -113,6 +118,7 @@ public sealed class IdleInvocationController : IDisposable
         )
         {
             ExtendActivationGrace(now, TimeSpan.FromSeconds(10));
+            ResetEligibleIdleTimer();
             DisableAutomaticallyActivatedEffect();
         }
 
@@ -120,6 +126,7 @@ public sealed class IdleInvocationController : IDisposable
 
         if (!_isSessionUsable || _isSystemSuspended)
         {
+            ResetEligibleIdleTimer();
             DisableAutomaticallyActivatedEffect();
             return;
         }
@@ -179,23 +186,57 @@ public sealed class IdleInvocationController : IDisposable
 
         // Never override an effect that is already enabled manually.
         if (timeoutMinutes == 0 || _isEnabled())
+        {
+            ResetEligibleIdleTimer();
+            return;
+        }
+
+        // We need a valid input timestamp to track continuous idle time.
+        if (!TryGetIdleDuration(out _, out var lastInputUptime))
+        {
+            ResetEligibleIdleTimer();
+            return;
+        }
+
+        // Any invocation-prevention condition resets the eligible-idle timer.
+        if (preventionBlocked || _isSettingsDialogOpen() || IsForegroundWhitelisted())
+        {
+            ResetEligibleIdleTimer();
+            return;
+        }
+
+        // Start a fresh eligible-idle countdown when:
+        // - No countdown is running, or
+        // - New user input has occurred since the last check.
+        if (
+            _eligibleIdleStartedAt is not { } eligibleIdleStartedAt
+            || lastInputUptime != _eligibleIdleLastInputUptime
+        )
+        {
+            _eligibleIdleStartedAt = now;
+            _eligibleIdleLastInputUptime = lastInputUptime;
+            return;
+        }
+
+        // Preserve the existing safety grace period.
+        // Eligible idle time may accumulate during this short grace period,
+        // but activation itself is not allowed until the grace period ends.
+        if (now < _activationAllowedAfter)
             return;
 
-        if (!TryGetIdleDuration(out var idleDuration, out var lastInputUptime))
-            return;
-
-        if (idleDuration < TimeSpan.FromMinutes(timeoutMinutes))
-            return;
-
-        if (now < _activationAllowedAfter || _isSettingsDialogOpen())
-            return;
-
-        if (IsForegroundWhitelisted() || preventionBlocked)
+        // Require the complete configured duration of continuous eligible idle time.
+        if (now - eligibleIdleStartedAt < TimeSpan.FromMinutes(timeoutMinutes))
             return;
 
         _automaticActivationLastInputUptime = lastInputUptime;
         SetEnabledAutomatically(true);
         SetAutomaticOwnership(true);
+    }
+
+    private void ResetEligibleIdleTimer()
+    {
+        _eligibleIdleStartedAt = null;
+        _eligibleIdleLastInputUptime = 0;
     }
 
     private bool IsForegroundWhitelisted()
@@ -221,6 +262,7 @@ public sealed class IdleInvocationController : IDisposable
                 return;
 
             ExtendActivationGrace(DateTimeOffset.Now, TimeSpan.FromSeconds(5));
+            ResetEligibleIdleTimer();
             DisableAutomaticallyActivatedEffect();
         });
     }
@@ -233,6 +275,7 @@ public sealed class IdleInvocationController : IDisposable
                 return;
 
             _isSystemSuspended = true;
+            ResetEligibleIdleTimer();
             DisableAutomaticallyActivatedEffect();
         });
     }
@@ -246,6 +289,7 @@ public sealed class IdleInvocationController : IDisposable
 
             _isSystemSuspended = false;
             ExtendActivationGrace(DateTimeOffset.Now, TimeSpan.FromSeconds(10));
+            ResetEligibleIdleTimer();
             DisableAutomaticallyActivatedEffect();
         });
     }
@@ -258,6 +302,7 @@ public sealed class IdleInvocationController : IDisposable
                 return;
 
             _isSessionUsable = false;
+            ResetEligibleIdleTimer();
             DisableAutomaticallyActivatedEffect();
         });
     }
@@ -271,6 +316,7 @@ public sealed class IdleInvocationController : IDisposable
 
             _isSessionUsable = true;
             ExtendActivationGrace(DateTimeOffset.Now, TimeSpan.FromSeconds(5));
+            ResetEligibleIdleTimer();
             DisableAutomaticallyActivatedEffect();
         });
     }
@@ -298,6 +344,7 @@ public sealed class IdleInvocationController : IDisposable
     {
         _wasActivatedAutomatically = active;
         _setIdleActivationActive(active);
+        ResetEligibleIdleTimer();
     }
 
     private void SetEnabledAutomatically(bool enabled)
